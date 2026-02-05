@@ -140,9 +140,12 @@ class MultipartUploadController {
     _state = UploadState.cancelled;
     _cancelToken?.cancel();
 
-    if (!_completer.isCompleted) {
-      _completer.completeError(CancelledException());
-    }
+    // Don't complete the completer here. The running async operation
+    // (_startUpload/_resumeUpload) will detect the cancellation via
+    // _throwIfCancelled() and rethrow CancelledException through the
+    // normal await chain in start(). Completing the completer here
+    // would cause an unhandled async error because _completer.future
+    // has no listener yet (start() hasn't returned it to the caller).
   }
 
   /// Starts the upload for the first time.
@@ -175,10 +178,16 @@ class MultipartUploadController {
         return;
       }
 
-      _state = UploadState.error;
-      if (!_completer.isCompleted) {
-        _completer.completeError(e);
+      // For cancel: state was already set by cancel().
+      // For other errors: set state to error.
+      if (_state != UploadState.cancelled) {
+        _state = UploadState.error;
       }
+
+      // Rethrow so the error propagates through the await chain in start()
+      // to the caller. This avoids the Completer timing issue where
+      // completeError() delivers the error before any listener is attached.
+      rethrow;
     }
   }
 
@@ -226,10 +235,11 @@ class MultipartUploadController {
         throw PausedException();
       }
 
-      _state = UploadState.error;
-      if (!_completer.isCompleted) {
-        _completer.completeError(e);
+      if (_state != UploadState.cancelled) {
+        _state = UploadState.error;
       }
+
+      rethrow;
     }
   }
 
