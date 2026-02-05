@@ -155,7 +155,16 @@ class S3Uploader extends Uploader with RetryMixin {
 
       // Resume existing controller
       controller.resume();
-      return await controller.start(); // Continue the same upload
+      try {
+        final response = await controller.start();
+        _controllers.remove(file.id);
+        return response;
+      } on PausedException {
+        rethrow;
+      } catch (e) {
+        _controllers.remove(file.id);
+        rethrow;
+      }
     } else if (file.s3Multipart.isMultipart && file.s3Multipart.uploadId != null) {
       // No controller but file has existing multipart upload - create controller in resume mode
       final controller = MultipartUploadController(

@@ -35,7 +35,13 @@ class MultipartUploadController {
   // State
   UploadState _state = UploadState.idle;
   CancelToken? _cancelToken;
-  final Completer<UploadResponse> _completer = Completer();
+  UploadResponse? _result;
+
+  /// Tracks the currently active upload operation (start or resume cycle).
+  /// Used to serialize start() calls — a new cycle awaits the old one
+  /// settling before proceeding, preventing concurrent upload cycles
+  /// from rapid pause/resume sequences.
+  Future<UploadResponse>? _activeOperation;
 
   /// Whether the upload has been started (first time).
   bool _uploadStarted = false;
@@ -69,45 +75,63 @@ class MultipartUploadController {
   /// Starts or resumes the upload.
   ///
   /// Returns a Future that completes when the upload is finished.
+  /// Serialized: if a previous cycle is still running (e.g. from a
+  /// pause/resume sequence), this waits for it to settle first.
   Future<UploadResponse> start() async {
-    // If already completed, return the existing result
-    if (_state == UploadState.completed && _completer.isCompleted) {
-      return _completer.future;
+    if (_state == UploadState.completed && _result != null) {
+      return _result!;
     }
 
     if (_state == UploadState.cancelled) {
       throw CancelledException();
     }
 
-    if (_uploadStarted) {
-      // Resume: abort any pending operations and restart
+    // If there's an active operation from a previous cycle, ensure it
+    // settles before starting a new one. This prevents concurrent upload
+    // cycles after rapid pause/resume sequences.
+    if (_activeOperation != null) {
       if (_cancelToken != null && !_cancelToken!.isCancelled) {
         _cancelToken!.cancel(_pausingReason);
       }
-      _cancelToken = CancelToken();
-      await _resumeUpload();
-
-      // Check if paused after resume attempt
-      if (_state == UploadState.paused) {
-        throw PausedException();
+      try {
+        await _activeOperation;
+      } catch (_) {
+        // Expected: old cycle throws PausedException or CancelledException
       }
-    } else {
-      // First start
-      _cancelToken = CancelToken();
-      await _startUpload();
+      _activeOperation = null;
 
-      // Check if paused after start attempt
+      // Re-check state after old operation settled — pause() may have been
+      // called while we were awaiting, and since the old token was already
+      // cancelled, pause() could only set _state (not cancel a token).
+      if (_state == UploadState.completed && _result != null) {
+        return _result!;
+      }
+      if (_state == UploadState.cancelled) {
+        throw CancelledException();
+      }
       if (_state == UploadState.paused) {
         throw PausedException();
       }
     }
 
-    return _completer.future;
+    // Create fresh cancel token for this cycle
+    _cancelToken = CancelToken();
+
+    if (_uploadStarted) {
+      _activeOperation = _resumeUpload();
+    } else {
+      _activeOperation = _startUpload();
+    }
+
+    return await _activeOperation!;
   }
 
   /// Pauses the upload.
   ///
-  /// Aborts current operations with special reason, creates new token for resume.
+  /// Aborts current operations with special reason. Does NOT create a new
+  /// cancel token — the old cancelled token stays so that any in-flight
+  /// or queued operations detect the cancellation. A fresh token is created
+  /// by start() after the old cycle has fully settled.
   void pause() {
     if (_state == UploadState.completed || _state == UploadState.cancelled) {
       return;
@@ -117,7 +141,6 @@ class MultipartUploadController {
     if (_cancelToken != null && !_cancelToken!.isCancelled) {
       _cancelToken!.cancel(_pausingReason);
     }
-    _cancelToken = CancelToken(); // New token for resume
   }
 
   /// Resumes the upload.
@@ -139,63 +162,43 @@ class MultipartUploadController {
 
     _state = UploadState.cancelled;
     _cancelToken?.cancel();
-
-    // Don't complete the completer here. The running async operation
-    // (_startUpload/_resumeUpload) will detect the cancellation via
-    // _throwIfCancelled() and rethrow CancelledException through the
-    // normal await chain in start(). Completing the completer here
-    // would cause an unhandled async error because _completer.future
-    // has no listener yet (start() hasn't returned it to the caller).
   }
 
   /// Starts the upload for the first time.
-  Future<void> _startUpload() async {
+  Future<UploadResponse> _startUpload() async {
     _state = UploadState.running;
     _uploadStarted = true;
 
     try {
-      // Create multipart upload
-
       final result = await options.createMultipartUpload(file);
 
       file.s3Multipart.uploadId = result.uploadId;
       file.s3Multipart.key = result.key;
       file.s3Multipart.isMultipart = true;
 
-      // Upload parts
       await _uploadParts();
 
-      // Complete
       final response = await _completeUpload();
-
       _state = UploadState.completed;
-      if (!_completer.isCompleted) {
-        _completer.complete(response);
-      }
+      _result = response;
+      return response;
     } catch (e) {
       if (_isPausingError(e)) {
-        // This is a pause, not an error - wait for resume
-        return;
+        throw PausedException();
       }
 
-      // For cancel: state was already set by cancel().
-      // For other errors: set state to error.
       if (_state != UploadState.cancelled) {
         _state = UploadState.error;
       }
 
-      // Rethrow so the error propagates through the await chain in start()
-      // to the caller. This avoids the Completer timing issue where
-      // completeError() delivers the error before any listener is attached.
       rethrow;
     }
   }
 
   /// Resumes the upload after being paused.
-  Future<void> _resumeUpload() async {
-    // If already completed, don't resume
-    if (_state == UploadState.completed && _completer.isCompleted) {
-      return;
+  Future<UploadResponse> _resumeUpload() async {
+    if (_state == UploadState.completed && _result != null) {
+      return _result!;
     }
 
     _state = UploadState.running;
@@ -220,18 +223,12 @@ class MultipartUploadController {
 
       // Complete
       final response = await _completeUpload();
-
       _state = UploadState.completed;
-      if (!_completer.isCompleted) {
-        _completer.complete(response);
-      }
+      _result = response;
+      return response;
     } catch (e) {
       if (_isPausingError(e)) {
-        // This is a pause, not an error - convert to PausedException so fluppy.resume() can handle it
-
-        // Set state back to paused
         _state = UploadState.paused;
-        // Throw PausedException so fluppy.resume() can catch it and handle properly
         throw PausedException();
       }
 
@@ -245,9 +242,7 @@ class MultipartUploadController {
 
   /// Uploads all remaining parts.
   Future<void> _uploadParts() async {
-    if (_state == UploadState.paused) {
-      throw CancelledException(_pausingReason);
-    }
+    _throwIfCancelled();
 
     final chunkSize = options.chunkSize(file);
     final totalParts = (file.size / chunkSize).ceil();
@@ -290,14 +285,15 @@ class MultipartUploadController {
     final futures = <Future<void>>[];
 
     for (final partNumber in partsToUpload) {
-      if (_state == UploadState.paused) {
-        throw CancelledException(_pausingReason);
+      // Stop spawning new futures if no longer running. Don't throw here —
+      // that would bypass Future.wait and orphan already-spawned futures.
+      // The spawned futures will detect the state change via _throwIfCancelled().
+      if (_state != UploadState.running) {
+        break;
       }
 
       final future = semaphore.run(() async {
-        if (_state == UploadState.paused) {
-          throw CancelledException(_pausingReason);
-        }
+        _throwIfCancelled();
 
         final part = await _uploadPart(partNumber, chunkSize, totalParts);
 
@@ -322,7 +318,15 @@ class MultipartUploadController {
       futures.add(future);
     }
 
-    await Future.wait(futures);
+    // Always await ALL spawned futures to prevent orphaned operations.
+    // Future.wait with eagerError: false (default) waits for all futures
+    // to settle before throwing the first error.
+    if (futures.isNotEmpty) {
+      await Future.wait(futures);
+    }
+
+    // If we exited the loop early (state changed), check if we should throw
+    _throwIfCancelled();
   }
 
   /// Uploads a single part with retry.
@@ -640,7 +644,7 @@ class MultipartUploadController {
     return false;
   }
 
-  /// Throws if cancelled.
+  /// Throws if cancelled or paused.
   void _throwIfCancelled() {
     if (_cancelToken?.isCancelled ?? false) {
       // Check if this is a pause or real cancel
@@ -650,6 +654,11 @@ class MultipartUploadController {
         throw CancelledException(_pausingReason);
       }
       throw CancelledException();
+    }
+    // Detect pause via state (covers window where cancel token check passes
+    // but state was set to paused before the next yield point)
+    if (_state == UploadState.paused) {
+      throw CancelledException(_pausingReason);
     }
     if (_state == UploadState.cancelled) {
       throw CancelledException();
@@ -674,6 +683,10 @@ class MultipartUploadController {
   /// This is the SINGLE SOURCE of progress reporting to prevent mixing
   /// completed-only and real-time progress values.
   void _emitAggregatedProgress() {
+    // Don't emit progress when not actively uploading — prevents straggling
+    // onSendProgress callbacks from Dio leaking events after pause/cancel.
+    if (_state != UploadState.running) return;
+
     // Calculate total in-progress bytes across all active parts
     final inProgressBytes = _partProgress.values.fold<int>(0, (sum, bytes) => sum + bytes);
 
