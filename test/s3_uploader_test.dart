@@ -1163,6 +1163,91 @@ void main() {
         await Future.delayed(const Duration(milliseconds: 100));
       });
 
+      /// Regression test: cancel() during the first _startUpload() must not
+      /// produce unhandled async errors (dangling exceptions).
+      ///
+      /// The bug: cancel() calls _completer.completeError() while start() is
+      /// still awaiting _startUpload(). At that point _completer.future has no
+      /// listener, so Dart reports the error as unhandled to the zone.
+      ///
+      /// Note: the earlier "controller removed on cancel" test masks this issue
+      /// because it pre-attaches .catchError() and accepts zone-level errors.
+      /// This test explicitly asserts the zone must stay clean.
+      test('cancel during first start does not produce unhandled async errors', () async {
+        final uploader = S3Uploader(
+          dio: createMockDio(
+            delay: const Duration(milliseconds: 200),
+          ),
+          options: S3UploaderOptions(
+            shouldUseMultipart: (file) => true,
+            getChunkSize: (file) => 5 * 1024 * 1024,
+            createMultipartUpload: (file) async {
+              // Slow enough that cancel() fires while we're awaiting this
+              await Future.delayed(const Duration(milliseconds: 200));
+              return const CreateMultipartUploadResult(
+                uploadId: 'test',
+                key: 'test',
+              );
+            },
+            signPart: (file, opts) async =>
+                const SignPartResult(url: 'https://mock.s3.com/part'),
+            listParts: (file, opts) async => [],
+            completeMultipartUpload: (file, opts) async =>
+                const CompleteMultipartResult(),
+            abortMultipartUpload: (file, opts) async {},
+            getUploadParameters: (file, opts) =>
+                throw UnimplementedError(),
+          ),
+        );
+
+        final file = FluppyFile.fromBytes(
+          Uint8List(15 * 1024 * 1024),
+          name: 'cancel-no-dangling.bin',
+        );
+
+        final zoneErrors = <Object>[];
+        bool cancelledProperly = false;
+
+        await runZonedGuarded(() async {
+          // Start upload (the normal usage pattern — no pre-attached catchError)
+          final uploadFuture = uploader.upload(
+            file,
+            onProgress: (_) {},
+            emitEvent: (_) {},
+          );
+
+          // Wait for _startUpload() to begin (hit createMultipartUpload await)
+          await Future.delayed(const Duration(milliseconds: 50));
+
+          // Cancel while _startUpload() is in progress
+          await uploader.cancel(file);
+
+          // The error should propagate cleanly through the normal await chain
+          try {
+            await uploadFuture;
+          } on CancelledException {
+            cancelledProperly = true;
+          }
+
+          // Allow extra time for any straggling microtasks
+          await Future.delayed(const Duration(milliseconds: 300));
+        }, (error, stackTrace) {
+          zoneErrors.add(error);
+        });
+
+        // The cancel exception must propagate through the normal await chain
+        expect(cancelledProperly, isTrue,
+            reason: 'CancelledException should propagate through the upload future');
+
+        // KEY ASSERTION: no unhandled errors should have leaked to the zone.
+        // If this fails, _completer was completed with an error before any
+        // listener was attached — the "dangling exception" bug.
+        expect(zoneErrors, isEmpty,
+            reason:
+                'Cancel during first start should not produce unhandled async errors. '
+                'Got zone errors: $zoneErrors');
+      });
+
       test('distinguishes pause from real cancellation', () async {
         final uploader = S3Uploader(
           dio: createMockDio(),
