@@ -1,3 +1,21 @@
+## 0.4.0 - 2026-02-05
+
+### Fixed
+
+**Concurrent Upload Cycles from Rapid Pause/Resume**
+
+- Serialized `start()` calls with `_activeOperation` tracking to prevent concurrent upload cycles
+- Fixed `pause()` creating a fresh `CancelToken` that let zombie futures bypass cancellation
+- Changed `_uploadParts()` for-loop to use `break` instead of `throw` to prevent orphaned futures
+- Added paused state detection in `_throwIfCancelled()` and after `_activeOperation` await
+- Added progress event guard to suppress straggling callbacks after pause/cancel
+
+### Breaking
+
+- Pausing an upload now throws `PausedException` through the upload future's await chain
+- Resuming creates a new upload future (the original future is settled on pause)
+- Code that awaits the upload future after pause must catch `PausedException`
+
 ## 0.3.0 - 2026-01-20
 
 ### Added
