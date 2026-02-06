@@ -469,10 +469,11 @@ void main() {
         await Future.delayed(const Duration(milliseconds: 250));
         await uploader.pause(file);
 
-        // Verify file has at least one uploaded part but isn't complete
-        // (Upload Future is still pending, waiting for resume)
-        expect(file.uploadedParts.length, greaterThan(0));
-        expect(file.uploadedParts.length, lessThan(3)); // Should not complete all 3 parts
+        // Upload future throws PausedException (pause = exception, resume = new future)
+        await expectLater(uploadFuture, throwsA(isA<PausedException>()));
+
+        // Upload was stopped before completion
+        expect(file.uploadedParts.length, lessThan(3));
 
         // Resume and wait for completion
         final resumeFuture = uploader.resume(
@@ -481,8 +482,6 @@ void main() {
           emitEvent: (_) {},
         );
 
-        // Both futures should complete successfully
-        await expectLater(uploadFuture, completes);
         await expectLater(resumeFuture, completes);
 
         // Verify all parts were uploaded
@@ -936,14 +935,17 @@ void main() {
         await Future.delayed(const Duration(milliseconds: 50));
         await uploader.pause(file);
 
-        // Start resume
+        // uploadFuture now throws PausedException immediately
+        await expectLater(uploadFuture, throwsA(isA<PausedException>()));
+
+        // Start resume (don't await — we'll pause during it)
         final resumeFuture = uploader.resume(
           file,
           onProgress: (_) {},
           emitEvent: (_) {},
         );
 
-        // Pause again during resume (while listParts or signPart is executing)
+        // Pause again during resume (while listParts is executing with 150ms delay)
         await Future.delayed(const Duration(milliseconds: 75));
         await uploader.pause(file);
 
@@ -958,7 +960,6 @@ void main() {
         );
 
         await expectLater(resumeFuture2, completes);
-        await expectLater(uploadFuture, completes);
       });
     });
 
@@ -977,12 +978,13 @@ void main() {
           options: S3UploaderOptions(
             shouldUseMultipart: (file) => true,
             getChunkSize: (file) => 5 * 1024 * 1024,
+            maxConcurrentParts: 1, // Sequential to make timing predictable
             createMultipartUpload: (file) async => const CreateMultipartUploadResult(
               uploadId: 'test',
               key: 'test',
             ),
             signPart: (file, opts) async {
-              await Future.delayed(const Duration(milliseconds: 100));
+              await Future.delayed(const Duration(milliseconds: 200));
               return const SignPartResult(url: 'https://mock.s3.com/part');
             },
             listParts: (file, opts) async => file.uploadedParts,
@@ -1009,10 +1011,8 @@ void main() {
         final paused1 = await uploader.pause(file);
         expect(paused1, isTrue); // Should succeed
 
-        // Try to pause again - should return false (already paused or no active upload)
-        // Note: This might return false if file status changed, or true if controller still exists
-        // The important thing is that resume works
-        await uploader.pause(file);
+        // uploadFuture throws PausedException (pause = exception)
+        await expectLater(uploadFuture, throwsA(isA<PausedException>()));
 
         // Resume - controller should still exist
         final resumeFuture = uploader.resume(
@@ -1021,12 +1021,8 @@ void main() {
           emitEvent: (_) {},
         );
 
-        // Wait for completion
-        final uploadResponse = await uploadFuture;
+        // Wait for resume to complete
         final resumeResponse = await resumeFuture;
-
-        // Both should complete successfully
-        expect(uploadResponse, isNotNull);
         expect(resumeResponse, isNotNull);
 
         // Controller should be removed after completion (can't pause)
@@ -1254,12 +1250,13 @@ void main() {
           options: S3UploaderOptions(
             shouldUseMultipart: (file) => true,
             getChunkSize: (file) => 5 * 1024 * 1024,
+            maxConcurrentParts: 1, // Sequential to make timing predictable
             createMultipartUpload: (file) async => const CreateMultipartUploadResult(
               uploadId: 'test',
               key: 'test',
             ),
             signPart: (file, opts) async {
-              await Future.delayed(const Duration(milliseconds: 100));
+              await Future.delayed(const Duration(milliseconds: 200));
               return const SignPartResult(url: 'https://mock.s3.com/part');
             },
             listParts: (file, opts) async => file.uploadedParts,
@@ -1285,6 +1282,9 @@ void main() {
         await Future.delayed(const Duration(milliseconds: 50));
         await uploader.pause(file);
 
+        // uploadFuture throws PausedException, not CancelledException
+        await expectLater(uploadFuture, throwsA(isA<PausedException>()));
+
         // Resume should work (pause was distinguished from cancel)
         final resumeFuture = uploader.resume(
           file,
@@ -1292,7 +1292,6 @@ void main() {
           emitEvent: (_) {},
         );
 
-        await uploadFuture;
         await resumeFuture;
 
         // Upload should complete successfully

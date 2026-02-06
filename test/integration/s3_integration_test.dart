@@ -473,19 +473,18 @@ void main() {
       // Reset counter to track resume
       final partsBeforeResume = signPartCallCount;
 
-      // Resume upload - the original uploadFuture will continue
-      final resumeFuture = uploader.resume(
+      // The upload future throws PausedException (new contract: pause propagates
+      // through the await chain, resume creates a new future)
+      await expectLater(uploadFuture, throwsA(isA<PausedException>()));
+
+      // Resume upload — creates a new future for the remaining work
+      final resumeResponse = await uploader.resume(
         file,
         onProgress: (info) {},
         emitEvent: (event) {},
       );
 
-      // Both futures should complete successfully
-      final uploadResponse = await uploadFuture;
-      final resumeResponse = await resumeFuture;
-
       // Verify upload completed
-      expect(uploadResponse.location, equals('$baseUrl/bucket/pause-resume.bin'));
       expect(resumeResponse.location, equals('$baseUrl/bucket/pause-resume.bin'));
 
       // Verify remaining parts were uploaded during resume
