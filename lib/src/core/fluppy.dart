@@ -239,6 +239,10 @@ class Fluppy {
   }
 
   /// Resumes a paused upload.
+  ///
+  /// When an upload is paused, the original upload future throws
+  /// [PausedException]. Calling resume starts a new upload cycle
+  /// that continues from where the previous one left off.
   Future<void> resume(String fileId) async {
     final file = _files[fileId];
     if (file == null) {

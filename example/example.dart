@@ -223,20 +223,25 @@ void main() async {
 
 /// Example of pause/resume flow
 Future<void> pauseResumeExample(Fluppy fluppy, String fileId) async {
-  // Start upload in background
-  final uploadFuture = fluppy.upload(fileId);
+  // Start upload — this future will throw PausedException if paused
+  try {
+    final uploadFuture = fluppy.upload(fileId);
 
-  // Wait a bit then pause
-  await Future.delayed(const Duration(seconds: 2));
-  await fluppy.pause(fileId);
-  print('Upload paused');
+    // Wait a bit then pause
+    await Future.delayed(const Duration(seconds: 2));
+    await fluppy.pause(fileId);
+    print('Upload paused');
 
-  // Wait then resume
+    // The original upload future throws PausedException
+    await uploadFuture;
+  } on PausedException {
+    print('Upload paused — original future completed');
+  }
+
+  // Wait then resume — creates a new upload future
   await Future.delayed(const Duration(seconds: 1));
   await fluppy.resume(fileId);
-  print('Upload resumed');
-
-  await uploadFuture;
+  print('Upload resumed and completed');
 }
 
 /// Example of retry flow
