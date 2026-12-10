@@ -548,12 +548,12 @@ class MockS3Server {
 
       // Single-part upload (PUT request)
       if (method == 'PUT' && !uri.queryParameters.containsKey('uploadId')) {
-        return _handleSinglePartUpload(request);
+        return await _handleSinglePartUpload(request);
       }
 
       // Multipart upload part (PUT with uploadId query param)
       if (method == 'PUT' && uri.queryParameters.containsKey('uploadId')) {
-        return _handleMultipartPartUpload(request);
+        return await _handleMultipartPartUpload(request);
       }
 
       return shelf.Response.notFound('Not found');

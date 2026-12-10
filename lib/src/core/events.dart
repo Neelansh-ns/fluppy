@@ -160,6 +160,11 @@ class UploadRetry extends FluppyEvent {
 /// Emitted when all uploads in the queue are complete.
 class AllUploadsComplete extends FluppyEvent {
   /// Dummy file for this event - use [successful] and [failed] instead.
+  ///
+  /// Throws a [StateError] when both lists are empty, which happens when no
+  /// file is left complete or failed: for example after `Fluppy.cancelAll()`,
+  /// or a `Fluppy.upload()` call with no files. A listener that reads `file`
+  /// for every event must handle [AllUploadsComplete] first.
   @override
   FluppyFile get file => successful.isNotEmpty ? successful.first : failed.first;
 

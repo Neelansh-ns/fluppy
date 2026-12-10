@@ -21,7 +21,7 @@ Add Fluppy to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  fluppy: ^0.4.0
+  fluppy: ^0.4.1
 ```
 
 Or install via command line:
@@ -177,7 +177,7 @@ await fluppy.upload();
 | Option                            | Type                                                | Description                                                 |
 | --------------------------------- | --------------------------------------------------- | ----------------------------------------------------------- |
 | `shouldUseMultipart`              | `bool Function(FluppyFile)?`                        | Decide per-file whether to use multipart (default: >100MiB) |
-| `limit`                           | `int`                                               | Max concurrent uploads (default: 6)                         |
+| `maxConcurrentParts`              | `int`                                               | Parts uploaded at once per multipart file (default: 3)      |
 | `getChunkSize`                    | `int Function(FluppyFile)?`                         | Chunk size for multipart (default: 5MiB)                    |
 | `getUploadParameters`             | `Future<UploadParameters> Function(...)`            | Get presigned URL for single-part upload                    |
 | `createMultipartUpload`           | `Future<CreateMultipartUploadResult> Function(...)` | Initiate multipart upload                                   |
@@ -190,13 +190,37 @@ await fluppy.upload();
 ### Control Methods
 
 ```dart
-await fluppy.upload();           // Upload all files
+await fluppy.upload();           // Upload all pending files
 await fluppy.upload(fileId);     // Upload specific file
 await fluppy.pause(fileId);      // Pause upload
 await fluppy.resume(fileId);     // Resume upload
 await fluppy.retry(fileId);      // Retry failed upload
-await fluppy.cancel(fileId);     // Cancel upload
+await fluppy.cancel(fileId);     // Cancel upload (uploading, or waiting for a slot)
 fluppy.removeFile(fileId);       // Remove file from queue
+```
+
+`upload()`, `retry()` and `resume()` futures always complete normally, including when the file is paused, cancelled or removed. The exception: without uploader resume support, `resume()` rethrows an error from `Uploader.resetFileState()`.
+
+### Concurrency
+
+`maxConcurrent` (default 6) is the number of files this `Fluppy` instance uploads at once: files with an `Uploader.upload()` or `Uploader.resume()` call in flight, however they were started (`upload()`, `upload(fileId)`, `retry()` or `resume()`). Other files wait in one first-in, first-out queue per instance, with status `pending`.
+
+- Parts within a file are limited separately, per file, by `S3UploaderOptions.maxConcurrentParts` (default 3). The most requests in flight is `maxConcurrent × maxConcurrentParts`.
+- Pausing, cancelling or removing a file frees its slot for the next file.
+- `cancel()` and `removeFile()` work on a waiting file too, and `cancel()` on a paused one. `pause()` works on an uploading file and on a waiting `resume()`.
+- `pauseAll()` pauses uploading files and waiting `resume()`s. Files waiting after `upload()` or `retry()` start as slots free; `cancelAll()` stops everything.
+- `isUploading` is true while any file is uploading or waiting. `AllUploadsComplete` fires once, when the queue drains and no file is paused; a paused file holds it back until it finishes, is cancelled or is removed.
+
+You can add files while others upload. Each `upload()` call joins the same queue, so the limit holds:
+
+```dart
+final fluppy = Fluppy(uploader: uploader, maxConcurrent: 3);
+
+// Add files as the user picks them: each upload() call joins the queue.
+void onFilePicked(String path) {
+  fluppy.addFile(FluppyFile.fromPath(path));
+  fluppy.upload(); // at most 3 files upload at once, oldest first
+}
 ```
 
 ## Examples

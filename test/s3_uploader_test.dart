@@ -1185,14 +1185,11 @@ void main() {
                 key: 'test',
               );
             },
-            signPart: (file, opts) async =>
-                const SignPartResult(url: 'https://mock.s3.com/part'),
+            signPart: (file, opts) async => const SignPartResult(url: 'https://mock.s3.com/part'),
             listParts: (file, opts) async => [],
-            completeMultipartUpload: (file, opts) async =>
-                const CompleteMultipartResult(),
+            completeMultipartUpload: (file, opts) async => const CompleteMultipartResult(),
             abortMultipartUpload: (file, opts) async {},
-            getUploadParameters: (file, opts) =>
-                throw UnimplementedError(),
+            getUploadParameters: (file, opts) => throw UnimplementedError(),
           ),
         );
 
@@ -1232,15 +1229,13 @@ void main() {
         });
 
         // The cancel exception must propagate through the normal await chain
-        expect(cancelledProperly, isTrue,
-            reason: 'CancelledException should propagate through the upload future');
+        expect(cancelledProperly, isTrue, reason: 'CancelledException should propagate through the upload future');
 
         // KEY ASSERTION: no unhandled errors should have leaked to the zone.
         // If this fails, _completer was completed with an error before any
         // listener was attached — the "dangling exception" bug.
         expect(zoneErrors, isEmpty,
-            reason:
-                'Cancel during first start should not produce unhandled async errors. '
+            reason: 'Cancel during first start should not produce unhandled async errors. '
                 'Got zone errors: $zoneErrors');
       });
 

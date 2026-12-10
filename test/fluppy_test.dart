@@ -12,6 +12,10 @@ class MockUploader extends Uploader {
   bool shouldFail = false;
   String? failMessage;
 
+  /// upload() calls in flight now, and the most there have been at once.
+  int active = 0;
+  int peakActive = 0;
+
   @override
   bool get supportsPause => true;
 
@@ -23,6 +27,20 @@ class MockUploader extends Uploader {
     FluppyFile file, {
     required ProgressCallback onProgress,
     required EventEmitter emitEvent,
+    CancellationToken? cancellationToken,
+  }) async {
+    active++;
+    if (active > peakActive) peakActive = active;
+    try {
+      return await _upload(file, onProgress: onProgress, cancellationToken: cancellationToken);
+    } finally {
+      active--;
+    }
+  }
+
+  Future<UploadResponse> _upload(
+    FluppyFile file, {
+    required ProgressCallback onProgress,
     CancellationToken? cancellationToken,
   }) async {
     if (shouldFail) {
@@ -455,16 +473,22 @@ void main() {
         );
 
         final files = [
-          FluppyFile.fromBytes(Uint8List.fromList([1]), name: 'test1.bin'),
-          FluppyFile.fromBytes(Uint8List.fromList([2]), name: 'test2.bin'),
-          FluppyFile.fromBytes(Uint8List.fromList([3]), name: 'test3.bin'),
+          for (var i = 1; i <= 6; i++) FluppyFile.fromBytes(Uint8List.fromList([i]), name: 'test$i.bin'),
         ];
 
-        fluppyLimited.addFiles(files);
-        await fluppyLimited.upload();
+        // One upload() per added file, as apps that add files over time do.
+        // The calls overlap and share one queue: the limit holds across them.
+        final calls = <Future<void>>[];
+        for (final file in files) {
+          fluppyLimited.addFile(file);
+          calls.add(fluppyLimited.upload());
+          await Future<void>.delayed(Duration.zero);
+        }
+        await Future.wait(calls);
 
+        expect(mockUploader.peakActive, equals(2));
         // All files should still upload eventually
-        expect(mockUploader.uploadedFiles.length, equals(3));
+        expect(mockUploader.uploadedFiles.length, equals(6));
 
         await fluppyLimited.dispose();
       });
