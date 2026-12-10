@@ -28,6 +28,7 @@
 - `upload(fileId)` on a file that is already uploading returns when that upload settles; it used to return at once.
 - `AllUploadsComplete` can also follow `upload(fileId)`, `retry()` and `resume()`, whenever the instance goes idle.
 - The `StateChanged` event for a failed upload reports `uploading` → `error` (was `pending` → `error`).
+- `AllUploadsComplete` can now also follow `pauseAll()` then `cancelAll()`, or the cancel or removal of the last paused file. As before, its `successful` and `failed` lists can both be empty (no file left complete or failed, for example after `cancelAll()`), and then its `file` getter throws a `StateError`; read `successful` and `failed` instead. This is unchanged from 0.4.0 and now documented.
 - Futures from `upload()`, `retry()` and `resume()` always complete normally, including when the file is paused, cancelled or removed while waiting. The one exception is unchanged: `resume()` rethrows an error from `Uploader.resetFileState()`.
 
 ## 0.4.0 - 2026-02-05
