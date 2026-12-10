@@ -2,7 +2,7 @@
 
 ### Fixed
 
-**`maxConcurrent` is enforced** ([#ISSUE](https://github.com/Neelansh-ns/fluppy/issues/ISSUE))
+**`maxConcurrent` is enforced** ([#18](https://github.com/Neelansh-ns/fluppy/issues/18))
 
 - `maxConcurrent` is now enforced across all `upload()`, `retry()` and `resume()` calls on an instance; previously overlapping calls could start every queued file. For example, with `maxConcurrent: 5`, calling `upload()` after each of 35 `addFile()` calls had 31 files uploading at once.
 - Each instance has one first-in, first-out queue. `maxConcurrent` counts files with an `Uploader.upload()` or `Uploader.resume()` call in flight, however they were started. Parts within a file are still limited per file (`S3UploaderOptions.maxConcurrentParts`).
