@@ -1327,6 +1327,101 @@ void main() {
       expect(fluppy.files.single.status, FileStatus.cancelled);
     });
 
+    test('cancel() leaves alone a newer attempt that is paused when uploader.cancel() returns', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+
+      slow.cancelGate = Completer<void>();
+      final cancelled = fluppy.cancel('a');
+      await settle();
+      slow.failWith('a', CancelledException()); // the old run ends
+      await settle();
+      fluppy.retry('a').ignore(); // a new attempt
+      await settle();
+      expect(await fluppy.pause('a'), isTrue);
+      slow.failWith('a', PausedException(), run: 1);
+      await settle();
+      expect(fluppy.files.single.status, FileStatus.paused);
+
+      slow.cancelGate!.complete();
+      await cancelled;
+      await settle();
+
+      expect(fluppy.files.single.status, FileStatus.paused);
+      expect(log.count<UploadCancelled>('a'), 1);
+    });
+
+    test('a paused file holds back AllUploadsComplete until it is cancelled or removed', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 4);
+      final log = EventLog(fluppy);
+      int allDone() => log.events.whereType<AllUploadsComplete>().length;
+      for (final id in ['c', 'r', 'x', 'y']) {
+        fluppy.addFile(fileNamed(id));
+      }
+      fluppy.upload().ignore();
+      await settle();
+
+      expect(await fluppy.pause('c'), isTrue);
+      expect(await fluppy.pause('r'), isTrue);
+      held.finish('x');
+      held.finish('y');
+      await settle();
+      expect(fluppy.isUploading, isFalse);
+      expect(allDone(), 0, reason: 'two files are paused');
+
+      await fluppy.cancel('c');
+      await settle();
+      expect(allDone(), 0, reason: 'r is still paused');
+
+      await fluppy.removeFile('r');
+      await settle();
+      expect(allDone(), 1);
+      final event = log.events.whereType<AllUploadsComplete>().single;
+      expect(event.successful.map((f) => f.id), ['x', 'y']);
+    });
+
+    test('pauseAll() then cancelAll(): one AllUploadsComplete', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 2);
+      final log = EventLog(fluppy);
+      for (final id in ['a', 'b', 'c']) {
+        fluppy.addFile(fileNamed(id));
+      }
+      fluppy.upload().ignore();
+      await settle();
+      fluppy.removeFile('c').ignore(); // only a and b
+      await settle();
+
+      await fluppy.pauseAll();
+      await settle();
+      expect(log.events.whereType<AllUploadsComplete>(), isEmpty);
+
+      await fluppy.cancelAll();
+      await settle();
+      expect(fluppy.files.map((f) => f.status), everyElement(FileStatus.cancelled));
+      expect(log.events.whereType<AllUploadsComplete>(), hasLength(1));
+    });
+
+    test('20,000 files that all fail synchronously: no stack overflow, one AllUploadsComplete', () async {
+      final names = ids('f', 20000);
+      slow.throwSyncOnStart.addAll(names);
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 3);
+      final log = EventLog(fluppy);
+      for (final id in names) {
+        fluppy.addFile(fileNamed(id));
+      }
+      await fluppy.upload();
+      // About 100,000 events, delivered to the listener one microtask each.
+      await pumpEventQueue();
+      expect(slow.callsFor('upload'), hasLength(20000));
+      expect(fluppy.failedFiles, hasLength(20000));
+      expect(log.events.whereType<AllUploadsComplete>(), hasLength(1));
+    });
+
     test('a resume() with every byte already uploaded completes without UploadResumed', () async {
       final held = HeldUploader();
       final fluppy = Fluppy(uploader: held, maxConcurrent: 1);
