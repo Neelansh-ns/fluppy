@@ -186,6 +186,111 @@ class EventLog {
       ];
 }
 
+/// An uploader whose runs outlive pause() and cancel(): neither settles the
+/// in-flight call, as with a real request already on the wire (for example
+/// an S3 complete-multipart call). The test settles each run itself.
+class LateUploader extends Uploader {
+  LateUploader({this.resumable = true});
+
+  final bool resumable;
+
+  /// Every uploader call, in order: 'upload:a', 'resume:a', 'pause:a',
+  /// 'cancel:a', 'reset:a'.
+  final List<String> calls = [];
+
+  /// Each file's runs, in start order. A run is settled by the test.
+  final Map<String, List<Completer<UploadResponse>>> runs = {};
+
+  /// Each file's cancellation tokens, one per run, in start order.
+  final Map<String, List<CancellationToken?>> tokens = {};
+
+  /// Files with a call in flight now, and the most one file ever had.
+  final Map<String, int> inFlight = {};
+  int maxPerFile = 0;
+
+  /// Files whose upload() throws synchronously.
+  final Set<String> throwSyncOnStart = {};
+
+  /// When set, pause(), cancel() or resetFileState() wait for it.
+  Completer<void>? pauseGate;
+  Completer<void>? cancelGate;
+  Completer<void>? resetGate;
+
+  /// When set, resetFileState() throws it.
+  Object? resetError;
+
+  List<String> callsFor(String kind) => [
+        for (final c in calls)
+          if (c.startsWith('$kind:')) c.substring(kind.length + 1),
+      ];
+
+  void finish(String id, {int run = 0}) => runs[id]![run].complete(UploadResponse(location: 'https://example.com/$id'));
+
+  void failWith(String id, Object error, {int run = 0}) => runs[id]![run].completeError(error);
+
+  Future<UploadResponse> _start(String kind, FluppyFile file, CancellationToken? token) {
+    calls.add('$kind:${file.id}');
+    if (throwSyncOnStart.contains(file.id)) {
+      throw StateError('uploader threw synchronously for ${file.id}');
+    }
+    final c = Completer<UploadResponse>();
+    (runs[file.id] ??= []).add(c);
+    (tokens[file.id] ??= []).add(token);
+    final n = (inFlight[file.id] ?? 0) + 1;
+    inFlight[file.id] = n;
+    if (n > maxPerFile) maxPerFile = n;
+    return c.future.whenComplete(() => inFlight[file.id] = inFlight[file.id]! - 1);
+  }
+
+  @override
+  Future<UploadResponse> upload(
+    FluppyFile file, {
+    required ProgressCallback onProgress,
+    required EventEmitter emitEvent,
+    CancellationToken? cancellationToken,
+  }) =>
+      _start('upload', file, cancellationToken);
+
+  @override
+  Future<UploadResponse> resume(
+    FluppyFile file, {
+    required ProgressCallback onProgress,
+    required EventEmitter emitEvent,
+    CancellationToken? cancellationToken,
+  }) =>
+      _start('resume', file, cancellationToken);
+
+  @override
+  Future<bool> pause(FluppyFile file) async {
+    calls.add('pause:${file.id}');
+    await pauseGate?.future;
+    return true;
+  }
+
+  @override
+  Future<void> cancel(FluppyFile file) async {
+    calls.add('cancel:${file.id}');
+    await cancelGate?.future;
+  }
+
+  @override
+  Future<void> resetFileState(FluppyFile file) async {
+    calls.add('reset:${file.id}');
+    await resetGate?.future;
+    final error = resetError;
+    if (error != null) throw error;
+  }
+
+  @override
+  bool get supportsPause => true;
+
+  @override
+  bool get supportsResume => resumable;
+
+  @override
+  Future<void> dispose() async {}
+}
+
 void main() {
   late HeldUploader uploader;
 
@@ -800,6 +905,447 @@ void main() {
       expect(blk.done, isTrue);
       expect(uploader.uploads, ['p', 'blk']);
       await fluppy.dispose();
+    });
+  });
+
+  group('late-settling runs and other edges', () {
+    late LateUploader slow;
+
+    setUp(() {
+      slow = LateUploader();
+    });
+
+    test('retry() while the cancelled run is in flight: the old run succeeding settles the retry', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('a'));
+      final first = Tracked(fluppy.upload('a'));
+      await settle();
+      await fluppy.cancel('a'); // the uploader has not settled the run
+      final again = Tracked(fluppy.retry('a'));
+      await settle();
+      expect(again.waiting, isTrue);
+
+      slow.finish('a'); // the old request made it through
+      await settle();
+
+      expect(first.done, isTrue);
+      expect(again.done, isTrue, reason: 'the retry() future must settle');
+      expect(fluppy.files.single.status, FileStatus.complete);
+      expect(slow.callsFor('upload'), ['a'], reason: 'nothing left to upload');
+      expect(fluppy.isUploading, isFalse);
+    });
+
+    test('upload(id) and upload() of a paused file whose run is still in flight settle when that run succeeds',
+        () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+      expect(await fluppy.pause('a'), isTrue);
+      final byId = Tracked(fluppy.upload('a'));
+      final all = Tracked(fluppy.upload());
+      await settle();
+      expect(byId.waiting, isTrue);
+
+      slow.finish('a');
+      await settle();
+
+      expect(byId.done, isTrue);
+      expect(all.done, isTrue);
+      expect(fluppy.files.single.status, FileStatus.complete);
+      expect(slow.callsFor('upload'), ['a']);
+    });
+
+    test('a non-resumable resume() settles when the paused run it superseded succeeds', () async {
+      slow = LateUploader(resumable: false);
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+      expect(await fluppy.pause('a'), isTrue);
+      final resumed = Tracked(fluppy.resume('a'));
+      await settle();
+      expect(resumed.waiting, isTrue);
+
+      slow.finish('a');
+      await settle();
+
+      expect(resumed.done, isTrue);
+      expect(fluppy.files.single.status, FileStatus.complete);
+      expect(slow.callsFor('upload'), ['a']);
+    });
+
+    test('a file never has two uploader calls in flight: a retry starts when the old run settles', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 2);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+      await fluppy.cancel('a');
+      final again = Tracked(fluppy.retry('a'));
+      await settle();
+      expect(slow.callsFor('upload'), ['a'], reason: 'a free slot is not enough: the old run is still in flight');
+
+      slow.failWith('a', CancelledException());
+      await settle();
+      expect(slow.callsFor('upload'), ['a', 'a']);
+      expect(fluppy.files.single.status, FileStatus.uploading);
+
+      slow.finish('a', run: 1);
+      await settle();
+      expect(again.done, isTrue);
+      expect(slow.maxPerFile, 1);
+      expect(fluppy.files.single.status, FileStatus.complete);
+    });
+
+    test('an error, cancellation or pause the uploader reports after pause() does not change the status', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 3);
+      final log = EventLog(fluppy);
+      for (final id in ['e', 'c', 'p']) {
+        fluppy.addFile(fileNamed(id));
+        fluppy.upload(id).ignore();
+      }
+      await settle();
+      for (final id in ['e', 'c', 'p']) {
+        expect(await fluppy.pause(id), isTrue);
+      }
+
+      slow.failWith('e', Exception('network'));
+      slow.failWith('c', CancelledException());
+      slow.failWith('p', PausedException());
+      await settle();
+
+      for (final id in ['e', 'c', 'p']) {
+        expect(fluppy.files.firstWhere((f) => f.id == id).status, FileStatus.paused, reason: id);
+        expect(log.count<UploadPaused>(id), 1, reason: id);
+      }
+      expect(log.count<UploadError>('e'), 0);
+      expect(log.count<UploadCancelled>('c'), 0);
+    });
+
+    test('cancel() leaves alone a newer run that started while uploader.cancel() was still running', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('blk'));
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('blk').ignore();
+      final first = Tracked(fluppy.upload('a'));
+      await settle();
+
+      slow.cancelGate = Completer<void>();
+      final cancelled = fluppy.cancel('a'); // a is waiting: cancelled at once
+      await settle();
+      final again = Tracked(fluppy.retry('a'));
+      await settle();
+      slow.finish('blk');
+      await settle();
+      expect(slow.callsFor('upload'), ['blk', 'a'], reason: 'the retry got the slot');
+
+      slow.cancelGate!.complete();
+      await cancelled;
+      await settle();
+
+      expect(first.done, isTrue);
+      expect(log.count<UploadCancelled>('a'), 1, reason: 'one cancel(), one UploadCancelled');
+      expect(fluppy.files.firstWhere((f) => f.id == 'a').status, FileStatus.uploading);
+      expect(slow.tokens['a']!.single!.isCancelled, isFalse);
+
+      slow.finish('a');
+      await settle();
+      expect(again.done, isTrue);
+      expect(fluppy.files.firstWhere((f) => f.id == 'a').status, FileStatus.complete);
+    });
+
+    test('pause() leaves alone a newer run that started while uploader.pause() was still running', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+
+      slow.pauseGate = Completer<void>();
+      final paused = fluppy.pause('a');
+      await settle();
+      slow.failWith('a', Exception('network')); // the run ends on its own meanwhile
+      await settle();
+      expect(fluppy.files.single.status, FileStatus.error);
+      final again = Tracked(fluppy.retry('a'));
+      await settle();
+      expect(slow.callsFor('upload'), ['a', 'a']);
+
+      slow.pauseGate!.complete();
+      expect(await paused, isFalse);
+      await settle();
+
+      expect(log.count<UploadPaused>('a'), 0);
+      expect(fluppy.files.single.status, FileStatus.uploading);
+      expect(slow.tokens['a']![1]!.isCancelled, isFalse);
+
+      slow.finish('a', run: 1);
+      await settle();
+      expect(again.done, isTrue);
+    });
+
+    test('a non-resumable resume() does not start before resetFileState() is done', () async {
+      slow = LateUploader(resumable: false);
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 2);
+      fluppy.addFile(fileNamed('p'));
+      fluppy.upload('p').ignore();
+      await settle();
+      expect(await fluppy.pause('p'), isTrue);
+      slow.failWith('p', PausedException());
+      await settle();
+
+      slow.resetGate = Completer<void>();
+      final resumed = Tracked(fluppy.resume('p'));
+      fluppy.addFile(fileNamed('b'));
+      fluppy.upload('b').ignore(); // pumps with a free slot
+      await settle();
+      expect(slow.callsFor('upload'), ['p', 'b'], reason: 'p waits for its reset');
+
+      slow.resetGate!.complete();
+      await settle();
+      expect(slow.callsFor('upload'), ['p', 'b', 'p']);
+      slow.finish('p', run: 1);
+      await settle();
+      expect(resumed.done, isTrue);
+    });
+
+    test('resume() rethrows a resetFileState() error; the file stays paused and never starts', () async {
+      slow = LateUploader(resumable: false);
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('p'));
+      fluppy.upload('p').ignore();
+      await settle();
+      expect(await fluppy.pause('p'), isTrue);
+      slow.failWith('p', PausedException());
+      await settle();
+
+      slow.resetError = StateError('reset failed');
+      final resumed = Tracked(fluppy.resume('p'));
+      await settle();
+      expect(resumed.errors, hasLength(1));
+      expect(fluppy.files.single.status, FileStatus.paused);
+      expect(fluppy.isUploading, isFalse);
+
+      fluppy.addFile(fileNamed('b'));
+      fluppy.upload('b').ignore();
+      await settle();
+      slow.finish('b');
+      await settle();
+      expect(slow.callsFor('upload'), ['p', 'b']);
+      expect(fluppy.files.firstWhere((f) => f.id == 'p').status, FileStatus.paused);
+    });
+
+    test('upload(id) of an uploading file completes when that upload settles', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+      final again = Tracked(fluppy.upload('a'));
+      await settle();
+      expect(again.waiting, isTrue);
+      slow.finish('a');
+      await settle();
+      expect(again.done, isTrue);
+      expect(slow.callsFor('upload'), ['a']);
+    });
+
+    test('after dispose(), upload(), upload(id), retry() and resume() complete and do nothing', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 2);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('e'));
+      fluppy.upload('e').ignore();
+      await settle();
+      held.fail('e');
+      await settle();
+      fluppy.addFile(fileNamed('n'));
+      final statuses = {for (final f in fluppy.files) f.id: f.status};
+
+      await fluppy.dispose();
+      final calls = [
+        Tracked(fluppy.upload()),
+        Tracked(fluppy.upload('n')),
+        Tracked(fluppy.retry('e')),
+        Tracked(fluppy.resume('e')),
+      ];
+      await settle();
+
+      expect(calls.every((c) => c.done), isTrue);
+      expect(held.starts, ['e']);
+      expect(log.count<UploadRetry>('e'), 0);
+      expect({for (final f in fluppy.files) f.id: f.status}, statuses);
+    });
+
+    test('no AllUploadsComplete once dispose() has been called', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 2);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload('a').ignore();
+      await settle();
+      await fluppy.dispose();
+      await settle();
+      expect(log.events.whereType<AllUploadsComplete>(), isEmpty);
+    });
+
+    test('pauseAll() puts a resume() that is waiting for a slot back to paused', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('p'));
+      fluppy.upload('p').ignore();
+      await settle();
+      expect(await fluppy.pause('p'), isTrue);
+      await settle();
+      fluppy.addFile(fileNamed('blk'));
+      fluppy.upload('blk').ignore();
+      await settle();
+      fluppy.resume('p').ignore();
+      await settle();
+      expect(fluppy.files.firstWhere((f) => f.id == 'p').status, FileStatus.pending);
+
+      await fluppy.pauseAll();
+      await settle();
+
+      expect(held.resumes, isEmpty);
+      expect(fluppy.files.firstWhere((f) => f.id == 'p').status, FileStatus.paused);
+      expect(fluppy.files.firstWhere((f) => f.id == 'blk').status, FileStatus.paused);
+      expect(fluppy.isUploading, isFalse);
+    });
+
+    test('AllUploadsComplete fires when every file fails synchronously in the first pump', () async {
+      slow.throwSyncOnStart.addAll(['a', 'b']);
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 5);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('a'));
+      fluppy.addFile(fileNamed('b'));
+      final done = Tracked(fluppy.upload());
+      await settle();
+      expect(done.done, isTrue);
+      expect(log.count<UploadError>('a') + log.count<UploadError>('b'), 2);
+      expect(log.events.whereType<AllUploadsComplete>(), hasLength(1));
+    });
+
+    test('upload() with nothing to upload emits AllUploadsComplete when idle, as 0.4.0 did', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 2);
+      final log = EventLog(fluppy);
+      int allDone() => log.events.whereType<AllUploadsComplete>().length;
+
+      await fluppy.upload(); // no files
+      await settle();
+      expect(allDone(), 1);
+
+      fluppy.addFile(fileNamed('a'));
+      fluppy.upload().ignore();
+      await settle();
+      held.finish('a');
+      await settle();
+      expect(allDone(), 2);
+      await fluppy.upload(); // everything is already complete
+      await settle();
+      expect(allDone(), 3);
+
+      fluppy.addFile(fileNamed('r'));
+      fluppy.upload('r').ignore();
+      await settle();
+      await fluppy.upload(); // nothing pending, but r is uploading
+      await settle();
+      expect(allDone(), 3);
+      expect(await fluppy.pause('r'), isTrue);
+      await settle();
+      await fluppy.upload(); // nothing pending, r is paused
+      await settle();
+      expect(allDone(), 3);
+    });
+
+    test('retry() reports pending at once, before it gets a slot', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('e'));
+      fluppy.upload('e').ignore();
+      await settle();
+      held.fail('e');
+      await settle();
+      fluppy.addFile(fileNamed('blk'));
+      fluppy.upload('blk').ignore();
+      await settle();
+
+      fluppy.retry('e').ignore();
+      await settle();
+
+      final changes = log.events.whereType<StateChanged>().where((e) => e.file.id == 'e').toList();
+      expect(changes.last.previousStatus, FileStatus.error);
+      expect(changes.last.newStatus, FileStatus.pending);
+      expect(fluppy.files.firstWhere((f) => f.id == 'e').status, FileStatus.pending);
+    });
+
+    test('cancel() of a paused file marks it cancelled, and retry() restarts it', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('p'));
+      fluppy.upload('p').ignore();
+      await settle();
+      expect(await fluppy.pause('p'), isTrue);
+      await settle();
+
+      await fluppy.cancel('p');
+      await settle();
+      expect(fluppy.files.single.status, FileStatus.cancelled);
+      expect(log.count<UploadCancelled>('p'), 1);
+      expect(held.cancels, ['p']);
+
+      final again = Tracked(fluppy.retry('p'));
+      await settle();
+      expect(held.uploads, ['p', 'p']);
+      held.finish('p');
+      await settle();
+      expect(again.done, isTrue);
+    });
+
+    test('cancel() of a paused file: a resume() made while uploader.cancel() runs finds nothing to resume', () async {
+      final fluppy = Fluppy(uploader: slow, maxConcurrent: 1);
+      fluppy.addFile(fileNamed('p'));
+      fluppy.upload('p').ignore();
+      await settle();
+      expect(await fluppy.pause('p'), isTrue);
+      slow.failWith('p', PausedException());
+      await settle();
+
+      slow.cancelGate = Completer<void>();
+      final cancelled = fluppy.cancel('p'); // the uploader aborts the upload
+      final resumed = Tracked(fluppy.resume('p'));
+      await settle();
+      slow.cancelGate!.complete();
+      await cancelled;
+      await settle();
+
+      expect(resumed.done, isTrue);
+      expect(slow.callsFor('resume'), isEmpty);
+      expect(fluppy.files.single.status, FileStatus.cancelled);
+    });
+
+    test('a resume() with every byte already uploaded completes without UploadResumed', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      final file = fileNamed('q');
+      fluppy.addFile(file);
+      fluppy.upload('q').ignore();
+      await settle();
+      expect(await fluppy.pause('q'), isTrue);
+      await settle();
+      file.progress = const UploadProgressInfo(bytesUploaded: 8, bytesTotal: 8);
+
+      fluppy.resume('q').ignore();
+      await settle();
+      expect(held.resumes, ['q']);
+      expect(log.count<UploadResumed>('q'), 0);
+      held.finish('q');
+      await settle();
+      expect(fluppy.files.single.status, FileStatus.complete);
     });
   });
 }
