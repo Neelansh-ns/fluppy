@@ -264,8 +264,9 @@ class Fluppy {
     final pending = pendingFiles;
     if (pending.isEmpty) {
       // Nothing to start. As in 0.4.0, an idle instance reports that
-      // everything is done.
-      if (!isUploading) _emitAllUploadsComplete();
+      // everything is done: once, if this is also the moment it became idle
+      // (a cancel() of the last paused file has not pumped yet).
+      if (!isUploading && !_checkIdle()) _emitAllUploadsComplete();
       return Future.value();
     }
     // Queue them all, then start: one pump sees the whole batch, so the
@@ -494,10 +495,12 @@ class Fluppy {
 
   /// Clears completed and failed files from the queue.
   void clearCompleted() {
-    _files.removeWhere(
-      (_, file) =>
-          file.status == FileStatus.complete || file.status == FileStatus.error || file.status == FileStatus.cancelled,
-    );
+    _files.removeWhere((fileId, file) {
+      final done =
+          file.status == FileStatus.complete || file.status == FileStatus.error || file.status == FileStatus.cancelled;
+      if (done) _attempts.remove(fileId);
+      return done;
+    });
   }
 
   /// Clears all files from the queue.
@@ -710,11 +713,14 @@ class Fluppy {
   /// unfinished files: nothing queued, running or paused. A paused file
   /// holds the event back until it finishes after [resume], or until it is
   /// cancelled or removed.
-  void _checkIdle() {
+  ///
+  /// Returns whether the instance went idle just now.
+  bool _checkIdle() {
     final busy = isUploading || _files.values.any((f) => f.status == FileStatus.paused);
     final wentIdle = _busy && !busy;
     _busy = busy;
     if (wentIdle) _emitAllUploadsComplete();
+    return wentIdle;
   }
 
   /// Emits [AllUploadsComplete], unless the instance is disposed or a file
