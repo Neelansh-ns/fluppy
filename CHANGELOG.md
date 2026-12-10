@@ -1,3 +1,30 @@
+## 0.4.1 - 2026-12-10
+
+### Fixed
+
+**`maxConcurrent` is enforced** ([#ISSUE](https://github.com/Neelansh-ns/fluppy/issues/ISSUE))
+
+- `maxConcurrent` is now enforced across all `upload()`, `retry()` and `resume()` calls on an instance; previously overlapping calls could start every queued file. For example, with `maxConcurrent: 5`, calling `upload()` after each of 35 `addFile()` calls had 31 files uploading at once.
+- Each instance has one first-in, first-out queue. `maxConcurrent` counts files with an `Uploader.upload()` or `Uploader.resume()` call in flight, however they were started. Parts within a file are still limited per file (`S3UploaderOptions.maxConcurrentParts`).
+- `cancel()`/`cancelAll()` now cancel a file that is waiting for a slot; previously it was ignored and started later.
+- `cancelAll()`, `clearAll()` and `dispose()` withdraw every waiting file before cancelling, so the slots they free cannot start a file that is being cancelled.
+- `isUploading` stays true while any file is uploading or waiting for a slot (it was cleared when the first `upload()` call returned).
+- `AllUploadsComplete` fires once, when nothing is uploading or waiting and no file is paused (it fired at the end of each `upload()` call, even with files still queued).
+- `Fluppy(maxConcurrent: 0)` or below now throws a `RangeError`; previously `upload()` never returned.
+- An error or cancellation that arrives from the uploader after `pause()`, `cancel()` or a new `resume()`/`retry()` no longer overwrites the file's status, and `UploadCancelled` is emitted once per cancel.
+- `resume()` without uploader resume support no longer loses a `cancel()`, `pause()` or `removeFile()` made during `Uploader.resetFileState()`.
+
+### Behaviour changes
+
+- Throughput returns to the configured limit. If you relied on the old behaviour, raise `maxConcurrent`.
+- `upload(fileId)`, `retry()` and `resume()` may wait for a slot. A waiting file has status `pending`: a resumed file goes `paused` → `pending` → `uploading`. `UploadResumed` is emitted when it starts.
+- `pause()` of a file waiting after `upload()`, `upload(fileId)` or `retry()` returns `false`. In 0.4.0, `upload(fileId)` and `retry()` started at once, so `pause()` could pause them. Use `cancel()` or `removeFile()` instead. `pause()` of a waiting `resume()` puts the file back to `paused` without calling the uploader.
+- `removeFile()` of a waiting `retry()`/`resume()` cancels it first, so the uploader can abort what the earlier attempt left. Removing a waiting file that never started only removes it.
+- `upload(fileId)` on a file that is already uploading returns when that upload settles; it used to return at once.
+- `AllUploadsComplete` can also follow `upload(fileId)`, `retry()` and `resume()`, whenever the instance goes idle.
+- The `StateChanged` event for a failed upload reports `uploading` → `error` (was `pending` → `error`).
+- Futures from `upload()`, `retry()` and `resume()` always complete normally, including when the file is paused, cancelled or removed while waiting.
+
 ## 0.4.0 - 2026-02-05
 
 ### Fixed
