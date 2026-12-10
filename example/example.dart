@@ -11,6 +11,7 @@ import 'package:fluppy/fluppy.dart';
 /// - Configure S3 uploads with presigned URLs
 /// - Handle upload events
 /// - Use pause/resume/retry functionality
+/// - Add files while others upload, within `maxConcurrent`
 void main() async {
   // Create a Fluppy instance with S3 uploader
   final fluppy = Fluppy(
@@ -223,32 +224,46 @@ void main() async {
 
 /// Example of pause/resume flow
 Future<void> pauseResumeExample(Fluppy fluppy, String fileId) async {
-  // Start upload — this future will throw PausedException if paused
-  try {
-    final uploadFuture = fluppy.upload(fileId);
+  final uploadFuture = fluppy.upload(fileId);
 
-    // Wait a bit then pause
-    await Future.delayed(const Duration(seconds: 2));
-    await fluppy.pause(fileId);
-    print('Upload paused');
+  // Wait a bit then pause
+  await Future.delayed(const Duration(seconds: 2));
+  await fluppy.pause(fileId);
+  print('Upload paused');
 
-    // The original upload future throws PausedException
-    await uploadFuture;
-  } on PausedException {
-    print('Upload paused — original future completed');
-  }
+  // The upload future completes (normally) once the file is paused
+  await uploadFuture;
 
-  // Wait then resume — creates a new upload future
+  // Wait then resume: resume() queues the file and returns. It continues
+  // as soon as a slot is free; listen for UploadResumed / UploadComplete.
   await Future.delayed(const Duration(seconds: 1));
   await fluppy.resume(fileId);
-  print('Upload resumed and completed');
+  print('Upload resumed');
+}
+
+/// Example of adding files while others upload.
+///
+/// Each upload() call joins the instance's one queue, so at most
+/// `maxConcurrent` files upload at once however many calls overlap.
+Future<void> addWhileUploadingExample(Fluppy fluppy, List<FluppyFile> picked) async {
+  final uploads = <Future<void>>[];
+  for (final file in picked) {
+    // For example, one file at a time as the user picks them
+    fluppy.addFile(file);
+    uploads.add(fluppy.upload()); // waits for a slot if all are busy
+  }
+
+  // Each future completes when the files it queued settle
+  await Future.wait(uploads);
+  print('Uploaded ${fluppy.completedFiles.length}, failed ${fluppy.failedFiles.length}');
 }
 
 /// Example of retry flow
 Future<void> retryExample(Fluppy fluppy, String fileId) async {
-  try {
-    await fluppy.upload(fileId);
-  } catch (e) {
+  // upload() completes normally; a failure shows in the file's status
+  // (and as an UploadError event).
+  await fluppy.upload(fileId);
+  if (fluppy.getFile(fileId)?.status == FileStatus.error) {
     print('Upload failed, retrying...');
     await fluppy.retry(fileId);
   }
