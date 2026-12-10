@@ -209,7 +209,7 @@ fluppy.removeFile(fileId);       // Remove file from queue
 - Pausing, cancelling or removing a file frees its slot for the next file.
 - `cancel()` and `removeFile()` work on a waiting file too, and `cancel()` on a paused one. `pause()` works on an uploading file and on a waiting `resume()`.
 - `pauseAll()` pauses uploading files and waiting `resume()`s. Files waiting after `upload()` or `retry()` start as slots free; `cancelAll()` stops everything.
-- `isUploading` is true while any file is uploading or waiting. `AllUploadsComplete` fires once, when the queue drains, unless a file is paused.
+- `isUploading` is true while any file is uploading or waiting. `AllUploadsComplete` fires once, when the queue drains and no file is paused; a paused file holds it back until it finishes, is cancelled or is removed.
 
 You can add files while others upload. Each `upload()` call joins the same queue, so the limit holds:
 

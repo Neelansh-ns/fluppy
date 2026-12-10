@@ -1,6 +1,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -26,8 +27,11 @@ enum _Start {
 
 /// One request to start a file, from the moment it is queued until it is
 /// withdrawn or its run ends. Callers asking for the file meanwhile share it.
-class _Entry {
-  _Entry(this.start, {required this.restart, required this.fromResume, this.ready = true});
+final class _Entry extends LinkedListEntry<_Entry> {
+  _Entry(this.fileId, this.start, {required this.restart, required this.fromResume, this.ready = true});
+
+  /// The file this request is for.
+  final String fileId;
 
   /// Which uploader call starts the file.
   final _Start start;
@@ -108,6 +112,11 @@ class Fluppy {
   /// keying by file id makes repeated requests for a file share one entry.
   final Map<String, _Entry> _queue = {};
 
+  /// The entries of [_queue], oldest first. A linked list, because the
+  /// pump takes from the front: a map would leave a run of removed slots
+  /// there that every pump scans again, quadratic in the batch size.
+  final LinkedList<_Entry> _order = LinkedList<_Entry>();
+
   /// Files with an [Uploader.upload] or [Uploader.resume] call in flight.
   ///
   /// Never holds more than [maxConcurrent] files.
@@ -120,8 +129,16 @@ class Fluppy {
   /// releases its slot from inside the pump's loop).
   bool _pumping = false;
 
-  /// Whether the scheduler had work at the end of the last pump.
+  /// Whether the instance had unfinished files (uploading, waiting or
+  /// paused) at the end of the last pump.
   bool _busy = false;
+
+  /// The attempt each file is on: a number from [_attemptSeq], new each
+  /// time the file is put on the queue. [cancel] and [pause] compare it
+  /// across their await, to leave a newer attempt alone. Numbers are never
+  /// reused, so a removed file's entry can go.
+  final Map<String, int> _attempts = {};
+  int _attemptSeq = 0;
 
   /// Set by [dispose]: nothing new starts.
   bool _disposed = false;
@@ -202,7 +219,8 @@ class Fluppy {
     }
 
     _files.remove(fileId);
-    _queue.remove(fileId)?.settle();
+    _attempts.remove(fileId);
+    _unqueue(fileId)?.settle();
     _emit(FileRemoved(file));
     _pump();
   }
@@ -282,16 +300,15 @@ class Fluppy {
 
     if (!uploader.supportsPause) return false;
 
-    // The run this call pauses. A run started while the uploader is pausing
-    // (by a retry() after this run failed) is a newer request, not this one.
-    final run = _running[fileId];
+    // The attempt this call pauses. One queued while the uploader is
+    // pausing (by a retry() after this run failed) is newer, not this one.
+    final attempt = _attempts[fileId];
 
     // First, mark the file as paused in the uploader
     final paused = await uploader.pause(file);
     if (!paused) return false;
 
-    final current = _running[fileId];
-    if (current != null && !identical(current, run)) return false;
+    if (_attempts[fileId] != attempt) return false;
 
     if (file.status == FileStatus.uploading) {
       // Cancel the token to abort in-flight operations
@@ -309,7 +326,7 @@ class Fluppy {
     final queued = _queue[fileId];
     final file = _files[fileId];
     if (queued == null || file == null || !queued.fromResume) return false;
-    _queue.remove(fileId);
+    _unqueue(fileId);
     _updateStatus(file, FileStatus.paused);
     queued.settle();
     _pump();
@@ -345,7 +362,7 @@ class Fluppy {
         await uploader.resetFileState(file);
       } catch (_) {
         if (identical(_queue[fileId], entry)) {
-          _queue.remove(fileId);
+          _unqueue(fileId);
           _updateStatus(file, FileStatus.paused);
           entry.settle();
           _pump();
@@ -412,9 +429,9 @@ class Fluppy {
     // resume() made meanwhile must find nothing to resume.
     if (file.status == FileStatus.paused) _markCancelled(file);
 
-    // The run this call cancels. A run started while the uploader is
-    // cancelling (by a retry() made meanwhile) is a newer request.
-    final run = _running[fileId];
+    // The attempt this call cancels. One queued while the uploader is
+    // cancelling (by a retry() made meanwhile) is newer, not this one.
+    final attempt = _attempts[fileId];
 
     // Cancel the token
     _cancellationTokens[fileId]?.cancel();
@@ -422,9 +439,10 @@ class Fluppy {
     // Cancel in the uploader (always: it may hold state from an earlier attempt)
     await uploader.cancel(file);
 
-    final current = _running[fileId];
-    final sameRun = current == null || identical(current, run);
-    if (sameRun && (file.status == FileStatus.uploading || file.status == FileStatus.paused)) {
+    // Still this attempt: mark it cancelled unless it ended meanwhile
+    // (a pause() made during the await is overridden: the upload is aborted).
+    final sameAttempt = _attempts[fileId] == attempt;
+    if (sameAttempt && (file.status == FileStatus.uploading || file.status == FileStatus.paused)) {
       _markCancelled(file);
     }
     _pump();
@@ -488,6 +506,7 @@ class Fluppy {
   Future<void> clearAll() async {
     await cancelAll();
     _files.clear();
+    _attempts.clear();
   }
 
   /// Gets overall progress across all files.
@@ -520,7 +539,7 @@ class Fluppy {
   _Entry _enqueue(FluppyFile file, _Start start, {required bool restart, required bool fromResume, bool ready = true}) {
     final queued = _queue[file.id];
     if (queued != null) return queued;
-    final entry = _Entry(start, restart: restart, fromResume: fromResume, ready: ready);
+    final entry = _Entry(file.id, start, restart: restart, fromResume: fromResume, ready: ready);
     if (_disposed) {
       entry.settle();
       return entry;
@@ -528,14 +547,23 @@ class Fluppy {
     if (file.status != FileStatus.pending) {
       _updateStatus(file, FileStatus.pending);
     }
+    _attempts[file.id] = ++_attemptSeq;
     _queue[file.id] = entry;
+    _order.add(entry);
+    return entry;
+  }
+
+  /// Takes [fileId]'s entry off the queue and returns it, if it has one.
+  _Entry? _unqueue(String fileId) {
+    final entry = _queue.remove(fileId);
+    entry?.unlink();
     return entry;
   }
 
   /// Withdraws a file waiting for a slot and marks it cancelled. Runs
   /// synchronously, so neither the pump nor another call can start it.
   void _cancelQueued(String fileId) {
-    final entry = _queue.remove(fileId);
+    final entry = _unqueue(fileId);
     if (entry == null) return;
     final file = _files[fileId];
     if (file != null) _markCancelled(file);
@@ -560,7 +588,7 @@ class Fluppy {
       while (!_disposed && _running.length < maxConcurrent) {
         final fileId = _nextStartable();
         if (fileId == null) break;
-        final entry = _queue.remove(fileId)!;
+        final entry = _unqueue(fileId)!;
         _running[fileId] = entry;
         // Busy from here: a run that fails synchronously ends before this
         // pump does, and the idle check below must still see the change.
@@ -578,7 +606,8 @@ class Fluppy {
   String? _nextStartable() {
     String? next;
     final stale = <String>[];
-    for (final MapEntry(key: fileId, value: entry) in _queue.entries) {
+    for (final entry in _order) {
+      final fileId = entry.fileId;
       // Its previous run is still settling, or resume() is still resetting
       // it: it starts later.
       if (_running.containsKey(fileId) || !entry.ready) continue;
@@ -591,7 +620,7 @@ class Fluppy {
       break;
     }
     for (final fileId in stale) {
-      _queue.remove(fileId)?.settle();
+      _unqueue(fileId)?.settle();
     }
     return next;
   }
@@ -628,7 +657,7 @@ class Fluppy {
       file.response = response;
       // The bytes are uploaded: a resume or retry asked for meanwhile has
       // nothing to do, and its caller's future completes now.
-      _queue.remove(fileId)?.settle();
+      _unqueue(fileId)?.settle();
       _updateStatus(file, FileStatus.complete);
       _emit(UploadComplete(file, response));
     } on PausedException {
@@ -677,11 +706,12 @@ class Fluppy {
     _emit(StateChanged(file, previousStatus, newStatus));
   }
 
-  /// Emits [AllUploadsComplete] once each time the scheduler goes idle
-  /// (nothing queued or running), unless a file is paused: a paused file
-  /// is unfinished, and its completion comes after [resume].
+  /// Emits [AllUploadsComplete] once each time the instance runs out of
+  /// unfinished files: nothing queued, running or paused. A paused file
+  /// holds the event back until it finishes after [resume], or until it is
+  /// cancelled or removed.
   void _checkIdle() {
-    final busy = isUploading;
+    final busy = isUploading || _files.values.any((f) => f.status == FileStatus.paused);
     final wentIdle = _busy && !busy;
     _busy = busy;
     if (wentIdle) _emitAllUploadsComplete();

@@ -9,11 +9,11 @@
 - `cancel()`/`cancelAll()` now cancel a file that is waiting for a slot; previously it was ignored and started later.
 - `cancelAll()`, `clearAll()` and `dispose()` withdraw every waiting file before cancelling, so the slots they free cannot start a file that is being cancelled.
 - `isUploading` stays true while any file is uploading or waiting for a slot (it was cleared when the first `upload()` call returned).
-- `AllUploadsComplete` fires once, when nothing is uploading or waiting and no file is paused (it fired at the end of each `upload()` call, even with files still queued). An `upload()` call with nothing to upload still emits it when nothing is uploading, as before.
+- `AllUploadsComplete` fires once, when nothing is uploading or waiting and no file is paused (it fired at the end of each `upload()` call, even with files still queued). If a paused file holds it back, it fires once that file finishes after `resume()`, or is cancelled or removed. An `upload()` call with nothing to upload still emits it when nothing is uploading, as before.
 - `Fluppy(maxConcurrent: 0)` or below now throws a `RangeError`; previously `upload()` never returned.
 - An error or cancellation that arrives from the uploader after `pause()`, `cancel()` or a new `resume()`/`retry()` no longer overwrites the file's status, and `UploadCancelled` is emitted once per cancel.
 - `resume()` without uploader resume support no longer loses a `cancel()`, `pause()` or `removeFile()` made during `Uploader.resetFileState()`.
-- `cancel()` and `pause()` act only on the upload they were called on. A `retry()` that starts while the uploader is still cancelling or pausing is no longer marked cancelled or paused.
+- `cancel()` and `pause()` act only on the attempt they were called on. A `retry()` made while the uploader is still cancelling or pausing is no longer marked cancelled or paused.
 - After `dispose()`, `upload()`, `retry()` and `resume()` do nothing and complete. `retry()` used to reset the file and call the disposed uploader.
 
 ### Behaviour changes
@@ -22,7 +22,7 @@
 - `upload(fileId)`, `retry()` and `resume()` may wait for a slot. A waiting file has status `pending`: a resumed file goes `paused` → `pending` → `uploading`. `UploadResumed` is emitted when it starts.
 - `pause()` of a file waiting after `upload()`, `upload(fileId)` or `retry()` returns `false`. In 0.4.0, `upload(fileId)` and `retry()` started at once, so `pause()` could pause them. Use `cancel()` or `removeFile()` instead. `pause()` of a waiting `resume()` puts the file back to `paused` without calling the uploader.
 - `pauseAll()` pauses uploading files and puts waiting `resume()`s back to `paused`. Files waiting after `upload()`, `upload(fileId)` or `retry()` keep waiting and start as slots free, as they did within one `upload()` call in 0.4.0. Use `cancelAll()` to stop them too.
-- `cancel()` of a paused file marks it `cancelled` and emits `UploadCancelled`. It used to stay `paused` although the uploader had aborted its upload, so a later `resume()` failed. Use `retry()` to start it again.
+- `cancel()` of a paused file marks it `cancelled` and emits `UploadCancelled`, and so do `cancelAll()`, `clearAll()` and `dispose()`. A paused file used to stay `paused` although the uploader had aborted its upload, so a later `resume()` failed. Use `retry()` to start it again.
 - `retry()` emits `StateChanged` (`error` or `cancelled` → `pending`) at once. The file stays `pending` until it gets a slot.
 - `removeFile()` of a waiting `retry()`/`resume()` cancels it first, so the uploader can abort what the earlier attempt left. Removing a waiting file that never started only removes it.
 - `upload(fileId)` on a file that is already uploading returns when that upload settles; it used to return at once.
