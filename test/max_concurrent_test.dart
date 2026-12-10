@@ -1384,6 +1384,23 @@ void main() {
       expect(event.successful.map((f) => f.id), ['x', 'y']);
     });
 
+    test('cancel() of the last paused file and an empty upload() in the same tick: one AllUploadsComplete', () async {
+      final held = HeldUploader();
+      final fluppy = Fluppy(uploader: held, maxConcurrent: 1);
+      final log = EventLog(fluppy);
+      fluppy.addFile(fileNamed('p'));
+      fluppy.upload().ignore();
+      await settle();
+      expect(await fluppy.pause('p'), isTrue);
+      await settle();
+
+      fluppy.cancel('p').ignore(); // pumps only after uploader.cancel()
+      fluppy.upload().ignore(); // nothing to upload
+      await settle();
+
+      expect(log.events.whereType<AllUploadsComplete>(), hasLength(1));
+    });
+
     test('pauseAll() then cancelAll(): one AllUploadsComplete', () async {
       final held = HeldUploader();
       final fluppy = Fluppy(uploader: held, maxConcurrent: 2);
