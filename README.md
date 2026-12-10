@@ -21,7 +21,7 @@ Add Fluppy to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  fluppy: ^0.4.0
+  fluppy: ^0.4.1
 ```
 
 Or install via command line:
@@ -199,7 +199,7 @@ await fluppy.cancel(fileId);     // Cancel upload (uploading, or waiting for a s
 fluppy.removeFile(fileId);       // Remove file from queue
 ```
 
-`upload()`, `retry()` and `resume()` futures always complete normally, including when the file is paused, cancelled or removed.
+`upload()`, `retry()` and `resume()` futures always complete normally, including when the file is paused, cancelled or removed. The exception: without uploader resume support, `resume()` rethrows an error from `Uploader.resetFileState()`.
 
 ### Concurrency
 
@@ -207,7 +207,8 @@ fluppy.removeFile(fileId);       // Remove file from queue
 
 - Parts within a file are limited separately, per file, by `S3UploaderOptions.maxConcurrentParts` (default 3). The most requests in flight is `maxConcurrent × maxConcurrentParts`.
 - Pausing, cancelling or removing a file frees its slot for the next file.
-- `cancel()` and `removeFile()` work on a waiting file too. `pause()` works on an uploading file and on a waiting `resume()`.
+- `cancel()` and `removeFile()` work on a waiting file too, and `cancel()` on a paused one. `pause()` works on an uploading file and on a waiting `resume()`.
+- `pauseAll()` pauses uploading files and waiting `resume()`s. Files waiting after `upload()` or `retry()` start as slots free; `cancelAll()` stops everything.
 - `isUploading` is true while any file is uploading or waiting. `AllUploadsComplete` fires once, when the queue drains, unless a file is paused.
 
 You can add files while others upload. Each `upload()` call joins the same queue, so the limit holds:
